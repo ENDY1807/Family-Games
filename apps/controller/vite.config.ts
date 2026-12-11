@@ -12,8 +12,10 @@ export default defineConfig(({ command }) => {
     throw new Error("TLS files missing. Run npm run tls -- --host <LAN-IP> from repository root.");
   }
 
+  const baseRoot = process.env.VITE_BASE_PATH || "/";
+
   return {
-    base: command === "build" ? "/controller/" : "/",
+    base: command === "build" ? `${baseRoot.replace(/\/$/, "")}/controller/` : "/",
     plugins: [react()],
     server: {
       host: "0.0.0.0",

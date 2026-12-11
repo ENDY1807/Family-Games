@@ -13,6 +13,7 @@ export default defineConfig(({ command }) => {
   }
 
   return {
+    base: process.env.VITE_BASE_PATH || "/",
     plugins: [react()],
     server: {
       host: "0.0.0.0",

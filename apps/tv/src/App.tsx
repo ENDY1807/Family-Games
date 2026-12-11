@@ -124,7 +124,10 @@ export default function App() {
     if (window.location.port === "5173") {
       return `${window.location.protocol}//${qrHost}:5174/?pair=${room.id}`;
     }
-    return `${window.location.origin}/controller/?pair=${room.id}`;
+    const base = import.meta.env.BASE_URL.endsWith("/")
+      ? import.meta.env.BASE_URL
+      : `${import.meta.env.BASE_URL}/`;
+    return `${window.location.origin}${base}controller/?pair=${room.id}`;
   }, [room, qrHost]);
 
   const selectedGame = findGameById(room?.gameId);
