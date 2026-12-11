@@ -30,6 +30,7 @@ type RoomInternal = {
   secondsLeft: number | null;
   timer?: NodeJS.Timeout;
   cameraActive: boolean;
+  cameraMirrored: boolean;
   cameraMessage: string;
   players: Player[];
   lastPoseScoreAt: number;
@@ -111,6 +112,7 @@ function toSnapshot(room: RoomInternal): RoomSnapshot {
     secondsLeft: room.secondsLeft,
     phoneConnected: Boolean(room.phoneSocketId),
     cameraActive: room.cameraActive,
+    cameraMirrored: room.cameraMirrored,
     cameraMessage: room.cameraMessage,
     players: room.players
   };
@@ -163,6 +165,7 @@ io.on("connection", (socket) => {
       roundDuration: 45,
       secondsLeft: 45,
       cameraActive: false,
+      cameraMirrored: false,
       cameraMessage: "Menunggu HP terhubung melalui scan QR.",
       players: createLocalPlayers(2),
       lastPoseScoreAt: 0
@@ -300,14 +303,39 @@ io.on("connection", (socket) => {
     emitRoom(room);
   });
 
-  socket.on("camera:status", (payload: { active?: boolean; message?: string }) => {
+  socket.on("camera:status", (payload: { active?: boolean; mirrored?: boolean; message?: string }) => {
     const room = getAuthorizedRoom(socket);
     if (!room || room.phoneSocketId !== socket.id) return;
     room.cameraActive = Boolean(payload?.active);
+    if (typeof payload?.mirrored === "boolean") {
+      room.cameraMirrored = payload.mirrored;
+    }
     if (typeof payload?.message === "string" && payload.message.trim()) {
       room.cameraMessage = payload.message.trim().slice(0, 160);
     }
     emitRoom(room);
+  });
+
+  socket.on("rtc:offer", (payload: { sdp?: unknown }) => {
+    const room = getAuthorizedRoom(socket);
+    if (!room || room.phoneSocketId !== socket.id) return;
+    io.to(room.hostSocketId).emit("rtc:offer", { sdp: payload?.sdp });
+  });
+
+  socket.on("rtc:answer", (payload: { sdp?: unknown }) => {
+    const room = getAuthorizedRoom(socket);
+    if (!room || room.hostSocketId !== socket.id || !room.phoneSocketId) return;
+    io.to(room.phoneSocketId).emit("rtc:answer", { sdp: payload?.sdp });
+  });
+
+  socket.on("rtc:ice", (payload: { candidate?: unknown }) => {
+    const room = getAuthorizedRoom(socket);
+    if (!room) return;
+    const target =
+      socket.id === room.phoneSocketId ? room.hostSocketId : room.phoneSocketId;
+    if (target) {
+      io.to(target).emit("rtc:ice", { candidate: payload?.candidate });
+    }
   });
 
   socket.on("game:poses", (payload: { poses?: PoseLandmark[][]; mirrored?: boolean }) => {

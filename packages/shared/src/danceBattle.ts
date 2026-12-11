@@ -35,6 +35,7 @@ export type RoomSnapshot = {
   secondsLeft: number | null;
   phoneConnected: boolean;
   cameraActive: boolean;
+  cameraMirrored?: boolean;
   cameraMessage: string;
   players: Player[];
 };

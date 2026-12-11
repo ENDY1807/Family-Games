@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { io, type Socket } from "socket.io-client";
-import Peer, { type DataConnection } from "peerjs";
+import Peer, { type DataConnection, type MediaConnection } from "peerjs";
 import {
   Camera,
   CameraOff,
@@ -135,6 +135,8 @@ export default function Controller() {
   const mirroredRef = useRef(false);
   const peerRef = useRef<Peer | null>(null);
   const connRef = useRef<DataConnection | null>(null);
+  const mediaCallRef = useRef<MediaConnection | null>(null);
+  const rtcPcRef = useRef<RTCPeerConnection | null>(null);
 
   useEffect(() => {
     roomRef.current = room;
@@ -154,11 +156,19 @@ export default function Controller() {
     socket?.emit(event, payload);
   }, []);
 
+  const closeVideoBridge = useCallback(() => {
+    mediaCallRef.current?.close();
+    mediaCallRef.current = null;
+    rtcPcRef.current?.close();
+    rtcPcRef.current = null;
+  }, []);
+
   const stopCamera = useCallback(() => {
     if (frameRef.current !== null) {
       cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
     }
+    closeVideoBridge();
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
     if (videoRef.current) videoRef.current.srcObject = null;
@@ -169,8 +179,8 @@ export default function Controller() {
     setCameraState("idle");
     const msg = "Kamera HP dimatikan.";
     setCameraMessage(msg);
-    sendCommand("camera:status", { active: false, message: msg });
-  }, [sendCommand]);
+    sendCommand("camera:status", { active: false, mirrored: false, message: msg });
+  }, [closeVideoBridge, sendCommand]);
 
   const pairWithCode = useCallback(
     (rawCode: string) => {
@@ -278,11 +288,23 @@ export default function Controller() {
       stopCamera();
       setStatusMessage("Sesi layar utama ditutup. Scan ulang QR baru.");
     };
+    const onRtcAnswer = async (payload: { sdp?: RTCSessionDescriptionInit }) => {
+      if (rtcPcRef.current && payload?.sdp) {
+        await rtcPcRef.current.setRemoteDescription(payload.sdp).catch(() => undefined);
+      }
+    };
+    const onRtcIce = async (payload: { candidate?: RTCIceCandidateInit }) => {
+      if (rtcPcRef.current && payload?.candidate) {
+        await rtcPcRef.current.addIceCandidate(payload.candidate).catch(() => undefined);
+      }
+    };
 
     socket.on("connect", onConnect);
     socket.on("disconnect", onDisconnect);
     socket.on("room:update", onRoomUpdate);
     socket.on("room:closed", onRoomClosed);
+    socket.on("rtc:answer", onRtcAnswer);
+    socket.on("rtc:ice", onRtcIce);
 
     if (socket.connected && initialCode) pairWithCode(initialCode);
 
@@ -291,11 +313,41 @@ export default function Controller() {
       socket.off("disconnect", onDisconnect);
       socket.off("room:update", onRoomUpdate);
       socket.off("room:closed", onRoomClosed);
+      socket.off("rtc:answer", onRtcAnswer);
+      socket.off("rtc:ice", onRtcIce);
+      closeVideoBridge();
       if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
       streamRef.current?.getTracks().forEach((t) => t.stop());
       landmarkerRef.current?.close();
     };
-  }, [initialCode, pairWithCode, stopCamera]);
+  }, [closeVideoBridge, initialCode, pairWithCode, stopCamera]);
+
+  const startVideoBridge = useCallback(async (stream: MediaStream) => {
+    closeVideoBridge();
+    const targetId = roomRef.current?.id;
+    if (!targetId) return;
+
+    if (USE_P2P) {
+      if (peerRef.current && peerRef.current.open) {
+        mediaCallRef.current = peerRef.current.call(targetId, stream);
+      }
+      return;
+    }
+
+    if (socket?.connected && typeof RTCPeerConnection !== "undefined") {
+      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      rtcPcRef.current = pc;
+      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+      pc.onicecandidate = (event) => {
+        if (event.candidate) {
+          socket.emit("rtc:ice", { candidate: event.candidate.toJSON() });
+        }
+      };
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      socket.emit("rtc:offer", { sdp: offer });
+    }
+  }, [closeVideoBridge]);
 
   const startCamera = async (modeOverride?: "environment" | "user") => {
     const targetFacing = modeOverride ?? facingMode;
@@ -370,7 +422,12 @@ export default function Controller() {
       setCameraState("active");
       const activeMsg = "Kamera HP aktif. Arahkan ke seluruh pemain.";
       setCameraMessage(activeMsg);
-      sendCommand("camera:status", { active: true, message: activeMsg });
+      sendCommand("camera:status", {
+        active: true,
+        mirrored: targetFacing === "user",
+        message: activeMsg
+      });
+      void startVideoBridge(stream).catch(() => undefined);
 
       const loop = () => {
         const video = videoRef.current;

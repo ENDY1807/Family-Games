@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { io, type Socket } from "socket.io-client";
-import Peer, { type DataConnection } from "peerjs";
+import Peer, { type DataConnection, type MediaConnection } from "peerjs";
 import { QRCodeSVG } from "qrcode.react";
 import {
   ArrowLeft,
@@ -73,7 +73,7 @@ type RemoteCommand =
   | { type: "game:end" }
   | { type: "game:reset" }
   | { type: "game:tap"; slotIndex: number }
-  | { type: "camera:status"; active: boolean; message: string }
+  | { type: "camera:status"; active: boolean; mirrored?: boolean; message: string }
   | { type: "game:poses"; poses: PoseLandmark[][]; mirrored: boolean };
 
 function randomPeerId(): string {
@@ -103,11 +103,33 @@ export default function App() {
   const [category, setCategory] = useState("ALL");
   const [search, setSearch] = useState("");
   const [nameDrafts, setNameDrafts] = useState<Record<number, string>>({});
+  const [hasRemoteStream, setHasRemoteStream] = useState(false);
 
   const peerRef = useRef<Peer | null>(null);
   const connRef = useRef<DataConnection | null>(null);
+  const mediaCallRef = useRef<MediaConnection | null>(null);
+  const rtcPcRef = useRef<RTCPeerConnection | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
+  const remoteVideoRef = useRef<HTMLVideoElement>(null);
   const roomRef = useRef<RoomSnapshot | null>(null);
   const lastPoseScoreAtRef = useRef(0);
+
+  const clearRemoteStream = useCallback(() => {
+    remoteStreamRef.current = null;
+    setHasRemoteStream(false);
+    if (remoteVideoRef.current) {
+      remoteVideoRef.current.srcObject = null;
+    }
+  }, []);
+
+  const attachRemoteStream = useCallback((stream: MediaStream) => {
+    remoteStreamRef.current = stream;
+    setHasRemoteStream(true);
+    if (remoteVideoRef.current) {
+      remoteVideoRef.current.srcObject = stream;
+      void remoteVideoRef.current.play().catch(() => undefined);
+    }
+  }, []);
 
   useEffect(() => {
     roomRef.current = room;
@@ -145,6 +167,9 @@ export default function App() {
   }, [room?.roundStarted, room?.roundDuration]);
 
   const initP2pSession = useCallback(() => {
+    mediaCallRef.current?.close();
+    mediaCallRef.current = null;
+    clearRemoteStream();
     connRef.current?.close();
     connRef.current = null;
     peerRef.current?.destroy();
@@ -169,8 +194,24 @@ export default function App() {
         secondsLeft: 45,
         phoneConnected: false,
         cameraActive: false,
+        cameraMirrored: false,
         cameraMessage: "Menunggu HP terhubung melalui scan QR.",
         players: createLocalPlayers(2)
+      });
+    });
+
+    peer.on("call", (call) => {
+      mediaCallRef.current?.close();
+      mediaCallRef.current = call;
+      call.answer();
+      call.on("stream", (stream) => {
+        attachRemoteStream(stream);
+      });
+      call.on("close", () => {
+        if (mediaCallRef.current === call) {
+          mediaCallRef.current = null;
+          clearRemoteStream();
+        }
       });
     });
 
@@ -297,9 +338,13 @@ export default function App() {
         }
 
         if (msg.type === "camera:status") {
+          if (!msg.active) {
+            clearRemoteStream();
+          }
           updateP2pRoom((prev) => ({
             ...prev,
             cameraActive: Boolean(msg.active),
+            cameraMirrored: Boolean(msg.mirrored),
             cameraMessage: msg.message || prev.cameraMessage
           }));
           return;
@@ -327,10 +372,14 @@ export default function App() {
       conn.on("close", () => {
         if (connRef.current?.peer === conn.peer) {
           connRef.current = null;
+          mediaCallRef.current?.close();
+          mediaCallRef.current = null;
+          clearRemoteStream();
           updateP2pRoom((prev) => ({
             ...prev,
             phoneConnected: false,
             cameraActive: false,
+            cameraMirrored: false,
             cameraMessage: "Koneksi HP terputus. Scan ulang QR untuk menyambungkan kembali."
           }));
         }
@@ -339,7 +388,7 @@ export default function App() {
 
     peer.on("disconnected", () => setConnected(false));
     peer.on("error", () => setConnected(false));
-  }, [updateP2pRoom]);
+  }, [attachRemoteStream, clearRemoteStream, updateP2pRoom]);
 
   useEffect(() => {
     if (USE_P2P) {
@@ -370,16 +419,50 @@ export default function App() {
       requestRoom();
     };
     const onDisconnect = () => setConnected(false);
-    const onRoomUpdate = (next: RoomSnapshot) => setRoom(next);
+    const onRoomUpdate = (next: RoomSnapshot) => {
+      if (!next.cameraActive) {
+        clearRemoteStream();
+      }
+      setRoom(next);
+    };
     const onRoomClosed = () => {
+      rtcPcRef.current?.close();
+      rtcPcRef.current = null;
+      clearRemoteStream();
       setRoom(null);
       requestRoom();
+    };
+    const onRtcOffer = async (payload: { sdp?: RTCSessionDescriptionInit }) => {
+      if (!payload?.sdp || typeof RTCPeerConnection === "undefined") return;
+      rtcPcRef.current?.close();
+      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      rtcPcRef.current = pc;
+      pc.ontrack = (event) => {
+        const stream = event.streams[0];
+        if (stream) attachRemoteStream(stream);
+      };
+      pc.onicecandidate = (event) => {
+        if (event.candidate) {
+          socket.emit("rtc:ice", { candidate: event.candidate.toJSON() });
+        }
+      };
+      await pc.setRemoteDescription(payload.sdp);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      socket.emit("rtc:answer", { sdp: answer });
+    };
+    const onRtcIce = async (payload: { candidate?: RTCIceCandidateInit }) => {
+      if (rtcPcRef.current && payload?.candidate) {
+        await rtcPcRef.current.addIceCandidate(payload.candidate).catch(() => undefined);
+      }
     };
 
     socket.on("connect", onConnect);
     socket.on("disconnect", onDisconnect);
     socket.on("room:update", onRoomUpdate);
     socket.on("room:closed", onRoomClosed);
+    socket.on("rtc:offer", onRtcOffer);
+    socket.on("rtc:ice", onRtcIce);
 
     if (socket.connected) requestRoom();
 
@@ -388,8 +471,12 @@ export default function App() {
       socket.off("disconnect", onDisconnect);
       socket.off("room:update", onRoomUpdate);
       socket.off("room:closed", onRoomClosed);
+      socket.off("rtc:offer", onRtcOffer);
+      socket.off("rtc:ice", onRtcIce);
+      rtcPcRef.current?.close();
+      rtcPcRef.current = null;
     };
-  }, [initP2pSession]);
+  }, [attachRemoteStream, clearRemoteStream, initP2pSession]);
 
   const qrHost = useMemo(() => {
     const browserHost = window.location.hostname;
@@ -549,6 +636,13 @@ export default function App() {
   const leaderboard = room ? getLeaderboard(room.players) : [];
   const winners = room?.roundFinished ? getRoundWinners(room.players) : [];
 
+  useEffect(() => {
+    if (isInArena && remoteVideoRef.current && remoteStreamRef.current) {
+      remoteVideoRef.current.srcObject = remoteStreamRef.current;
+      void remoteVideoRef.current.play().catch(() => undefined);
+    }
+  }, [isInArena, hasRemoteStream]);
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -706,9 +800,41 @@ export default function App() {
               <div className="arena-camera-card">
                 <div className="camera-status-head">
                   <Camera size={22} aria-hidden="true" />
-                  <h2>{room.cameraActive ? "Kamera HP Sedang Aktif" : "Status Kamera HP"}</h2>
+                  <h2>{room.cameraActive ? "Kamera HP (Live)" : "Status Kamera HP"}</h2>
                 </div>
-                <p>{room.cameraMessage}</p>
+                <div className="arena-video-frame">
+                  <video
+                    ref={remoteVideoRef}
+                    width={1280}
+                    height={720}
+                    muted
+                    autoPlay
+                    playsInline
+                    className={`arena-video ${room.cameraMirrored ? "mirrored" : ""} ${
+                      hasRemoteStream ? "live" : ""
+                    }`}
+                  />
+                  {hasRemoteStream ? (
+                    <div className="arena-lanes-overlay" aria-hidden="true">
+                      {room.players.map((p) => (
+                        <div className="arena-lane" key={p.id}>
+                          <span
+                            className="slot-badge"
+                            style={{ backgroundColor: SLOT_COLORS[p.slot] }}
+                          >
+                            P{p.slot}
+                          </span>
+                          <span>{p.handsRaised ? "Tangan naik!" : p.name}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="arena-video-placeholder">
+                      <Camera size={28} aria-hidden="true" />
+                      <p>{room.cameraMessage}</p>
+                    </div>
+                  )}
+                </div>
                 <p className="arena-hint">
                   Pastikan {room.players.length} pemain terlihat sejajar dari kiri ke kanan di depan
                   kamera HP.
