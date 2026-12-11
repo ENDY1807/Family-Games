@@ -30,7 +30,8 @@ import {
   type SlotPoseMatch
 } from "@family-play/shared";
 
-const socket: Socket = io("/", { autoConnect: true, transports: ["websocket", "polling"] });
+const serverUrl = import.meta.env.VITE_SERVER_URL || "/";
+const socket: Socket = io(serverUrl, { autoConnect: true, transports: ["websocket", "polling"] });
 
 const SLOT_COLORS: Record<1 | 2 | 3 | 4, string> = {
   1: "#F3BD62",

@@ -1,0 +1,8 @@
+{
+  "appId": "com.familyplay.app",
+  "appName": "FAMILY PLAY",
+  "webDir": "apps/tv/dist",
+  "server": {
+    "androidScheme": "https"
+  }
+}
