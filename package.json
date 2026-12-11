@@ -1,0 +1,24 @@
+{
+  "name": "family-play",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -k \"npm:dev:server\" \"npm:dev:tv\" \"npm:dev:controller\"",
+    "start": "npm --workspace @family-play/server run start",
+    "dev:server": "npm --workspace @family-play/server run dev",
+    "dev:tv": "npm --workspace @family-play/tv run dev",
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "node --test \"packages/shared/src/*.test.ts\"",
+    "tls": "node scripts/setup-tls.mjs",
+    "dev:controller": "npm --workspace @family-play/controller run dev"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.3"
+  }
+}
