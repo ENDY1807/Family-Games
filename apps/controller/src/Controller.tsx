@@ -6,6 +6,8 @@ import {
   CameraOff,
   Check,
   Gamepad2,
+  Maximize,
+  Minimize,
   Play,
   RefreshCw,
   RotateCcw,
@@ -116,11 +118,13 @@ export default function Controller() {
   const [facingMode, setFacingMode] = useState<"environment" | "user">("environment");
   const [cameraState, setCameraState] = useState<"idle" | "loading" | "active" | "error">("idle");
   const [cameraMessage, setCameraMessage] = useState("Kamera belum aktif.");
+  const [isLandscapeFullscreen, setIsLandscapeFullscreen] = useState(false);
 
   const [category, setCategory] = useState("ALL");
   const [search, setSearch] = useState("");
   const [nameDrafts, setNameDrafts] = useState<Record<number, string>>({});
 
+  const cameraBoxRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -323,6 +327,7 @@ export default function Controller() {
           facingMode: targetFacing,
           width: { ideal: 1280 },
           height: { ideal: 720 },
+          aspectRatio: { ideal: 16 / 9 },
           frameRate: { ideal: 24, max: 30 }
         }
       });
@@ -426,6 +431,28 @@ export default function Controller() {
     }
   };
 
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      setIsLandscapeFullscreen(document.fullscreenElement === cameraBoxRef.current);
+    };
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    return () => document.removeEventListener("fullscreenchange", onFullscreenChange);
+  }, []);
+
+  const toggleLandscapeFullscreen = async () => {
+    const box = cameraBoxRef.current;
+    if (!box) return;
+    if (document.fullscreenElement === box) {
+      await document.exitFullscreen?.().catch(() => undefined);
+      (screen.orientation as { unlock?: () => void } | undefined)?.unlock?.();
+      return;
+    }
+    await box.requestFullscreen?.().catch(() => undefined);
+    await (screen.orientation as { lock?: (o: string) => Promise<void> } | undefined)
+      ?.lock?.("landscape")
+      .catch(() => undefined);
+  };
+
   const visibleGames = useMemo(() => {
     const byCat = filterGamesByCategory(GAMES, category);
     const q = search.trim().toLowerCase();
@@ -487,24 +514,49 @@ export default function Controller() {
                   <p className="kicker">KAMERA BERSAMA · SESI {room.id}</p>
                   <h2 id="cam-heading">Kamera HP ({room.players.length} Pemain)</h2>
                 </div>
-                <button type="button" className="ghost-btn" onClick={toggleFacingMode}>
-                  <RefreshCw size={15} aria-hidden="true" />
-                  <span>{facingMode === "environment" ? "Belakang" : "Depan"}</span>
-                </button>
+                <div className="cam-head-actions">
+                  <button type="button" className="ghost-btn" onClick={toggleFacingMode}>
+                    <RefreshCw size={15} aria-hidden="true" />
+                    <span>{facingMode === "environment" ? "Belakang" : "Depan"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() => void toggleLandscapeFullscreen()}
+                    aria-label={isLandscapeFullscreen ? "Keluar layar penuh landscape" : "Buka layar penuh landscape"}
+                  >
+                    {isLandscapeFullscreen ? (
+                      <Minimize size={15} aria-hidden="true" />
+                    ) : (
+                      <Maximize size={15} aria-hidden="true" />
+                    )}
+                    <span>{isLandscapeFullscreen ? "Kecilkan" : "Landscape"}</span>
+                  </button>
+                </div>
               </div>
 
-              <div className="camera-box">
+              <div ref={cameraBoxRef} className="camera-box">
                 <video
                   ref={videoRef}
-                  width={640}
-                  height={360}
+                  width={1280}
+                  height={720}
                   playsInline
                   muted
                   className={`phone-video ${facingMode === "user" ? "mirrored" : ""} ${
                     cameraState === "active" ? "live" : ""
                   }`}
                 />
-                <canvas ref={canvasRef} width={640} height={360} className="phone-overlay" />
+                <canvas ref={canvasRef} width={1280} height={720} className="phone-overlay" />
+                {isLandscapeFullscreen && (
+                  <button
+                    type="button"
+                    className="cam-fs-exit"
+                    onClick={() => void toggleLandscapeFullscreen()}
+                  >
+                    <Minimize size={15} aria-hidden="true" />
+                    <span>Keluar Landscape</span>
+                  </button>
+                )}
                 {cameraState !== "active" && (
                   <div className="cam-placeholder">
                     <Camera size={28} aria-hidden="true" />
