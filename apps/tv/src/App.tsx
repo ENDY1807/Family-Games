@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { io, type Socket } from "socket.io-client";
+import Peer, { type DataConnection } from "peerjs";
 import { QRCodeSVG } from "qrcode.react";
 import {
   ArrowLeft,
@@ -24,15 +25,25 @@ import {
   GAMES,
   MAX_PLAYER_NAME_LENGTH,
   MAX_PLAYERS,
+  MAX_SCORE,
+  applyPoseScoring,
+  createLocalPlayers,
   filterGamesByCategory,
   findGameById,
   getLeaderboard,
   getRoundWinners,
+  mapPosesToPlayerSlots,
+  sanitizePlayerName,
+  setPlayerCount,
+  type PoseLandmark,
   type RoomSnapshot
 } from "@family-play/shared";
 
+const USE_P2P = import.meta.env.VITE_P2P_MODE === "true";
 const serverUrl = import.meta.env.VITE_SERVER_URL || "/";
-const socket: Socket = io(serverUrl, { autoConnect: true, transports: ["websocket", "polling"] });
+const socket: Socket | null = USE_P2P
+  ? null
+  : io(serverUrl, { autoConnect: true, transports: ["websocket", "polling"] });
 
 const SLOT_COLORS: Record<1 | 2 | 3 | 4, string> = {
   1: "#F3BD62",
@@ -48,6 +59,32 @@ const DURATION_OPTIONS: ReadonlyArray<{ label: string; seconds: number | null }>
   { label: "Bebas", seconds: null }
 ];
 
+const ICE_SERVERS = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" }
+];
+
+type RemoteCommand =
+  | { type: "pair" }
+  | { type: "players:configure"; count?: number; names?: string[] }
+  | { type: "game:select"; gameId: string }
+  | { type: "round:duration"; seconds: number | null }
+  | { type: "game:start" }
+  | { type: "game:end" }
+  | { type: "game:reset" }
+  | { type: "game:tap"; slotIndex: number }
+  | { type: "camera:status"; active: boolean; message: string }
+  | { type: "game:poses"; poses: PoseLandmark[][]; mirrored: boolean };
+
+function randomPeerId(): string {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let code = "";
+  for (let i = 0; i < 6; i++) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return `FP-${code}`;
+}
+
 function formatTimer(secondsLeft: number | null, duration: number | null): string {
   if (duration === null) return "Bebas";
   const value = Math.max(0, secondsLeft ?? duration);
@@ -57,7 +94,7 @@ function formatTimer(secondsLeft: number | null, duration: number | null): strin
 }
 
 export default function App() {
-  const [connected, setConnected] = useState(socket.connected);
+  const [connected, setConnected] = useState(USE_P2P ? false : Boolean(socket?.connected));
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
   const [lanHosts, setLanHosts] = useState<string[]>([]);
   const [selectedHost, setSelectedHost] = useState<string>("");
@@ -67,14 +104,259 @@ export default function App() {
   const [search, setSearch] = useState("");
   const [nameDrafts, setNameDrafts] = useState<Record<number, string>>({});
 
+  const peerRef = useRef<Peer | null>(null);
+  const connRef = useRef<DataConnection | null>(null);
+  const roomRef = useRef<RoomSnapshot | null>(null);
+  const lastPoseScoreAtRef = useRef(0);
+
   useEffect(() => {
+    roomRef.current = room;
+    if (USE_P2P && room && connRef.current?.open) {
+      connRef.current.send({ type: "room:update", room });
+    }
+  }, [room]);
+
+  const updateP2pRoom = useCallback((updater: (prev: RoomSnapshot) => RoomSnapshot) => {
+    setRoom((prev) => {
+      if (!prev) return prev;
+      return updater(prev);
+    });
+  }, []);
+
+  // Countdown timer for P2P host mode
+  useEffect(() => {
+    if (!USE_P2P || !room?.roundStarted || room.roundDuration === null) return;
+    const interval = window.setInterval(() => {
+      setRoom((prev) => {
+        if (!prev || !prev.roundStarted || prev.secondsLeft === null) return prev;
+        if (prev.secondsLeft <= 1) {
+          return {
+            ...prev,
+            secondsLeft: 0,
+            roundStarted: false,
+            roundFinished: true,
+            players: prev.players.map((p) => ({ ...p, handsRaised: false }))
+          };
+        }
+        return { ...prev, secondsLeft: prev.secondsLeft - 1 };
+      });
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [room?.roundStarted, room?.roundDuration]);
+
+  const initP2pSession = useCallback(() => {
+    connRef.current?.close();
+    connRef.current = null;
+    peerRef.current?.destroy();
+
+    const id = randomPeerId();
+    setConnected(false);
+    setRoom(null);
+
+    const peer = new Peer(id, {
+      config: { iceServers: ICE_SERVERS }
+    });
+    peerRef.current = peer;
+
+    peer.on("open", (openId) => {
+      setConnected(true);
+      setRoom({
+        id: openId,
+        gameId: "dance-battle",
+        roundStarted: false,
+        roundFinished: false,
+        roundDuration: 45,
+        secondsLeft: 45,
+        phoneConnected: false,
+        cameraActive: false,
+        cameraMessage: "Menunggu HP terhubung melalui scan QR.",
+        players: createLocalPlayers(2)
+      });
+    });
+
+    peer.on("connection", (conn) => {
+      if (connRef.current && connRef.current.open && connRef.current.peer !== conn.peer) {
+        conn.on("open", () => {
+          conn.send({
+            type: "pair:rejected",
+            error: "Sudah ada 1 HP yang terhubung. Aplikasi ini hanya menggunakan 1 HP."
+          });
+          window.setTimeout(() => conn.close(), 200);
+        });
+        return;
+      }
+
+      connRef.current = conn;
+
+      conn.on("open", () => {
+        updateP2pRoom((prev) => {
+          const next: RoomSnapshot = {
+            ...prev,
+            phoneConnected: true,
+            cameraMessage: "HP terhubung sebagai remote dan kamera bersama."
+          };
+          conn.send({ type: "room:update", room: next });
+          return next;
+        });
+      });
+
+      conn.on("data", (raw) => {
+        const msg = raw as RemoteCommand;
+        if (!msg || typeof msg !== "object") return;
+
+        if (msg.type === "pair") {
+          if (roomRef.current) {
+            conn.send({ type: "room:update", room: { ...roomRef.current, phoneConnected: true } });
+          }
+          return;
+        }
+
+        if (msg.type === "players:configure") {
+          updateP2pRoom((prev) => {
+            let nextPlayers = prev.players;
+            if (typeof msg.count === "number") {
+              nextPlayers = setPlayerCount(nextPlayers, msg.count);
+            }
+            if (Array.isArray(msg.names)) {
+              nextPlayers = nextPlayers.map((p, idx) => ({
+                ...p,
+                name: sanitizePlayerName(msg.names?.[idx], p.slot)
+              }));
+            }
+            return { ...prev, players: nextPlayers };
+          });
+          return;
+        }
+
+        if (msg.type === "game:select") {
+          updateP2pRoom((prev) =>
+            prev.roundStarted
+              ? prev
+              : { ...prev, gameId: findGameById(msg.gameId).id, roundFinished: false }
+          );
+          return;
+        }
+
+        if (msg.type === "round:duration") {
+          updateP2pRoom((prev) =>
+            prev.roundStarted
+              ? prev
+              : { ...prev, roundDuration: msg.seconds, secondsLeft: msg.seconds }
+          );
+          return;
+        }
+
+        if (msg.type === "game:start") {
+          updateP2pRoom((prev) => ({
+            ...prev,
+            roundStarted: true,
+            roundFinished: false,
+            secondsLeft: prev.roundDuration,
+            players: prev.players.map((p) => ({
+              ...p,
+              name: sanitizePlayerName(p.name, p.slot),
+              score: 0,
+              handsRaised: false
+            }))
+          }));
+          return;
+        }
+
+        if (msg.type === "game:end") {
+          updateP2pRoom((prev) => ({
+            ...prev,
+            roundStarted: false,
+            roundFinished: true,
+            players: prev.players.map((p) => ({ ...p, handsRaised: false }))
+          }));
+          return;
+        }
+
+        if (msg.type === "game:reset") {
+          updateP2pRoom((prev) => ({
+            ...prev,
+            roundStarted: false,
+            roundFinished: false,
+            secondsLeft: prev.roundDuration,
+            players: prev.players.map((p) => ({ ...p, score: 0, handsRaised: false }))
+          }));
+          return;
+        }
+
+        if (msg.type === "game:tap") {
+          updateP2pRoom((prev) => {
+            if (!prev.roundStarted) return prev;
+            return {
+              ...prev,
+              players: prev.players.map((p, idx) =>
+                idx === msg.slotIndex ? { ...p, score: Math.min(MAX_SCORE, p.score + 1) } : p
+              )
+            };
+          });
+          return;
+        }
+
+        if (msg.type === "camera:status") {
+          updateP2pRoom((prev) => ({
+            ...prev,
+            cameraActive: Boolean(msg.active),
+            cameraMessage: msg.message || prev.cameraMessage
+          }));
+          return;
+        }
+
+        if (msg.type === "game:poses" && Array.isArray(msg.poses)) {
+          const now = Date.now();
+          const canScore =
+            Boolean(roomRef.current?.roundStarted) && now - lastPoseScoreAtRef.current >= 120;
+          if (canScore) {
+            lastPoseScoreAtRef.current = now;
+          }
+          updateP2pRoom((prev) => {
+            const matches = mapPosesToPlayerSlots(msg.poses, prev.players.length, {
+              mirrored: msg.mirrored
+            });
+            return {
+              ...prev,
+              players: applyPoseScoring(prev.players, matches, canScore)
+            };
+          });
+        }
+      });
+
+      conn.on("close", () => {
+        if (connRef.current?.peer === conn.peer) {
+          connRef.current = null;
+          updateP2pRoom((prev) => ({
+            ...prev,
+            phoneConnected: false,
+            cameraActive: false,
+            cameraMessage: "Koneksi HP terputus. Scan ulang QR untuk menyambungkan kembali."
+          }));
+        }
+      });
+    });
+
+    peer.on("disconnected", () => setConnected(false));
+    peer.on("error", () => setConnected(false));
+  }, [updateP2pRoom]);
+
+  useEffect(() => {
+    if (USE_P2P) {
+      initP2pSession();
+      return () => {
+        connRef.current?.close();
+        peerRef.current?.destroy();
+      };
+    }
+
+    if (!socket) return;
+
     const requestRoom = () => {
       socket.emit(
         "room:create",
         (res: { ok?: boolean; room?: RoomSnapshot; lanHosts?: string[] }) => {
-          if (res?.ok && res.room) {
-            setRoom(res.room);
-          }
+          if (res?.ok && res.room) setRoom(res.room);
           if (Array.isArray(res?.lanHosts) && res.lanHosts.length > 0) {
             setLanHosts(res.lanHosts);
             setSelectedHost((prev) => prev || res.lanHosts![0]);
@@ -99,9 +381,7 @@ export default function App() {
     socket.on("room:update", onRoomUpdate);
     socket.on("room:closed", onRoomClosed);
 
-    if (socket.connected) {
-      requestRoom();
-    }
+    if (socket.connected) requestRoom();
 
     return () => {
       socket.off("connect", onConnect);
@@ -109,7 +389,7 @@ export default function App() {
       socket.off("room:update", onRoomUpdate);
       socket.off("room:closed", onRoomClosed);
     };
-  }, []);
+  }, [initP2pSession]);
 
   const qrHost = useMemo(() => {
     const browserHost = window.location.hostname;
@@ -149,31 +429,118 @@ export default function App() {
   };
 
   const setPlayersCount = (count: number) => {
-    socket.emit("players:configure", { count });
+    if (USE_P2P) {
+      updateP2pRoom((prev) => ({ ...prev, players: setPlayerCount(prev.players, count) }));
+      return;
+    }
+    socket?.emit("players:configure", { count });
   };
 
   const commitPlayerNames = (nextDrafts: Record<number, string>) => {
     if (!room) return;
     const names = room.players.map((p, idx) => nextDrafts[idx] ?? p.name);
-    socket.emit("players:configure", { names });
+    if (USE_P2P) {
+      updateP2pRoom((prev) => ({
+        ...prev,
+        players: prev.players.map((p, idx) => ({
+          ...p,
+          name: sanitizePlayerName(names[idx], p.slot)
+        }))
+      }));
+      return;
+    }
+    socket?.emit("players:configure", { names });
   };
 
   const selectGame = (gameId: string) => {
-    socket.emit("game:select", { gameId });
+    if (USE_P2P) {
+      updateP2pRoom((prev) =>
+        prev.roundStarted ? prev : { ...prev, gameId: findGameById(gameId).id, roundFinished: false }
+      );
+      return;
+    }
+    socket?.emit("game:select", { gameId });
   };
 
   const setDuration = (seconds: number | null) => {
-    socket.emit("round:duration", { seconds });
+    if (USE_P2P) {
+      updateP2pRoom((prev) =>
+        prev.roundStarted ? prev : { ...prev, roundDuration: seconds, secondsLeft: seconds }
+      );
+      return;
+    }
+    socket?.emit("round:duration", { seconds });
   };
 
-  const startRound = () => socket.emit("game:start");
-  const endRound = () => socket.emit("game:end");
-  const resetToMenu = () => socket.emit("game:reset");
-  const tapScore = (slotIndex: number) => socket.emit("game:tap", { slotIndex });
+  const startRound = () => {
+    if (USE_P2P) {
+      updateP2pRoom((prev) => ({
+        ...prev,
+        roundStarted: true,
+        roundFinished: false,
+        secondsLeft: prev.roundDuration,
+        players: prev.players.map((p) => ({
+          ...p,
+          name: sanitizePlayerName(p.name, p.slot),
+          score: 0,
+          handsRaised: false
+        }))
+      }));
+      return;
+    }
+    socket?.emit("game:start");
+  };
+
+  const endRound = () => {
+    if (USE_P2P) {
+      updateP2pRoom((prev) => ({
+        ...prev,
+        roundStarted: false,
+        roundFinished: true,
+        players: prev.players.map((p) => ({ ...p, handsRaised: false }))
+      }));
+      return;
+    }
+    socket?.emit("game:end");
+  };
+
+  const resetToMenu = () => {
+    if (USE_P2P) {
+      updateP2pRoom((prev) => ({
+        ...prev,
+        roundStarted: false,
+        roundFinished: false,
+        secondsLeft: prev.roundDuration,
+        players: prev.players.map((p) => ({ ...p, score: 0, handsRaised: false }))
+      }));
+      return;
+    }
+    socket?.emit("game:reset");
+  };
+
+  const tapScore = (slotIndex: number) => {
+    if (USE_P2P) {
+      updateP2pRoom((prev) => {
+        if (!prev.roundStarted) return prev;
+        return {
+          ...prev,
+          players: prev.players.map((p, idx) =>
+            idx === slotIndex ? { ...p, score: Math.min(MAX_SCORE, p.score + 1) } : p
+          )
+        };
+      });
+      return;
+    }
+    socket?.emit("game:tap", { slotIndex });
+  };
 
   const regenerateQr = () => {
+    if (USE_P2P) {
+      initP2pSession();
+      return;
+    }
     setRoom(null);
-    socket.emit("room:create", (res: { ok?: boolean; room?: RoomSnapshot }) => {
+    socket?.emit("room:create", (res: { ok?: boolean; room?: RoomSnapshot }) => {
       if (res?.ok && res.room) setRoom(res.room);
     });
   };
@@ -197,7 +564,13 @@ export default function App() {
         <div className="topbar-status">
           <span className={`status-pill ${connected ? "ok" : "warn"}`}>
             <Wifi size={14} aria-hidden="true" />
-            <span>{connected ? "Server Terhubung" : "Menghubungkan..."}</span>
+            <span>
+              {connected
+                ? USE_P2P
+                  ? "P2P Siap (Tanpa Server)"
+                  : "Server Terhubung"
+                : "Menghubungkan..."}
+            </span>
           </span>
           {room?.phoneConnected && (
             <span className="status-pill ok">
@@ -219,7 +592,11 @@ export default function App() {
           <section className="qr-gate-card" aria-live="polite">
             <QrCode size={40} aria-hidden="true" />
             <h1>Menyiapkan Kode QR...</h1>
-            <p>Sedang menghubungkan layar ke server lokal.</p>
+            <p>
+              {USE_P2P
+                ? "Menghubungkan jalur WebRTC peer-to-peer untuk kode QR."
+                : "Sedang menghubungkan layar ke server lokal."}
+            </p>
           </section>
         ) : !room.phoneConnected ? (
           <section className="qr-gate-card" aria-labelledby="qr-gate-title">

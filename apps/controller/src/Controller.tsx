@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { io, type Socket } from "socket.io-client";
+import Peer, { type DataConnection } from "peerjs";
 import {
   Camera,
   CameraOff,
@@ -30,8 +31,16 @@ import {
   type SlotPoseMatch
 } from "@family-play/shared";
 
+const USE_P2P = import.meta.env.VITE_P2P_MODE === "true";
 const serverUrl = import.meta.env.VITE_SERVER_URL || "/";
-const socket: Socket = io(serverUrl, { autoConnect: true, transports: ["websocket", "polling"] });
+const socket: Socket | null = USE_P2P
+  ? null
+  : io(serverUrl, { autoConnect: true, transports: ["websocket", "polling"] });
+
+const ICE_SERVERS = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" }
+];
 
 const SLOT_COLORS: Record<1 | 2 | 3 | 4, string> = {
   1: "#F3BD62",
@@ -98,7 +107,7 @@ export default function Controller() {
 
   const [codeInput, setCodeInput] = useState(initialCode);
   const [paired, setPaired] = useState(false);
-  const [connected, setConnected] = useState(socket.connected);
+  const [connected, setConnected] = useState(USE_P2P ? false : Boolean(socket?.connected));
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
   const [statusMessage, setStatusMessage] = useState(
     initialCode ? "Menghubungkan HP ke layar utama..." : "Masukkan kode sesi dari layar utama."
@@ -120,6 +129,8 @@ export default function Controller() {
   const lastSendRef = useRef(0);
   const roomRef = useRef<RoomSnapshot | null>(null);
   const mirroredRef = useRef(false);
+  const peerRef = useRef<Peer | null>(null);
+  const connRef = useRef<DataConnection | null>(null);
 
   useEffect(() => {
     roomRef.current = room;
@@ -129,22 +140,14 @@ export default function Controller() {
     mirroredRef.current = facingMode === "user";
   }, [facingMode]);
 
-  const pairWithCode = useCallback((rawCode: string) => {
-    const clean = rawCode.trim().toUpperCase().slice(0, 6);
-    if (!clean) {
-      setStatusMessage("Isi kode sesi 6 huruf/angka dari layar utama.");
+  const sendCommand = useCallback((event: string, payload?: Record<string, unknown>) => {
+    if (USE_P2P) {
+      if (connRef.current?.open) {
+        connRef.current.send({ type: event, ...payload });
+      }
       return;
     }
-    socket.emit("room:phone-pair", { roomId: clean }, (res: { ok?: boolean; error?: string; room?: RoomSnapshot }) => {
-      if (!res?.ok || !res.room) {
-        setPaired(false);
-        setStatusMessage(res?.error ?? "Gagal menghubungkan HP.");
-        return;
-      }
-      setPaired(true);
-      setRoom(res.room);
-      setStatusMessage("HP terhubung sebagai kamera & remote.");
-    });
+    socket?.emit(event, payload);
   }, []);
 
   const stopCamera = useCallback(() => {
@@ -162,15 +165,106 @@ export default function Controller() {
     setCameraState("idle");
     const msg = "Kamera HP dimatikan.";
     setCameraMessage(msg);
-    socket.emit("camera:status", { active: false, message: msg });
-  }, []);
+    sendCommand("camera:status", { active: false, message: msg });
+  }, [sendCommand]);
+
+  const pairWithCode = useCallback(
+    (rawCode: string) => {
+      const clean = rawCode.trim().toUpperCase().slice(0, 12);
+      if (!clean) {
+        setStatusMessage("Isi kode sesi dari layar utama.");
+        return;
+      }
+
+      if (USE_P2P) {
+        const peer = peerRef.current;
+        if (!peer || !peer.open) {
+          setStatusMessage("Menunggu koneksi P2P siap...");
+          return;
+        }
+        connRef.current?.close();
+        setStatusMessage("Menghubungkan ke layar utama...");
+        const conn = peer.connect(clean, { reliable: true });
+        connRef.current = conn;
+
+        conn.on("open", () => {
+          conn.send({ type: "pair" });
+        });
+
+        conn.on("data", (raw) => {
+          const msg = raw as { type?: string; room?: RoomSnapshot; error?: string };
+          if (msg?.type === "pair:rejected") {
+            setPaired(false);
+            setStatusMessage(msg.error ?? "Sudah ada 1 HP yang terhubung.");
+            return;
+          }
+          if (msg?.type === "room:update" && msg.room) {
+            setPaired(true);
+            setRoom(msg.room);
+            setStatusMessage("HP terhubung sebagai kamera & remote.");
+          }
+        });
+
+        conn.on("close", () => {
+          setPaired(false);
+          setRoom(null);
+          stopCamera();
+          setStatusMessage("Koneksi dengan layar utama terputus.");
+        });
+
+        conn.on("error", () => {
+          setPaired(false);
+          setStatusMessage("Gagal terhubung ke kode sesi tersebut.");
+        });
+        return;
+      }
+
+      socket?.emit(
+        "room:phone-pair",
+        { roomId: clean },
+        (res: { ok?: boolean; error?: string; room?: RoomSnapshot }) => {
+          if (!res?.ok || !res.room) {
+            setPaired(false);
+            setStatusMessage(res?.error ?? "Gagal menghubungkan HP.");
+            return;
+          }
+          setPaired(true);
+          setRoom(res.room);
+          setStatusMessage("HP terhubung sebagai kamera & remote.");
+        }
+      );
+    },
+    [stopCamera]
+  );
 
   useEffect(() => {
+    if (USE_P2P) {
+      const peer = new Peer({ config: { iceServers: ICE_SERVERS } });
+      peerRef.current = peer;
+
+      peer.on("open", () => {
+        setConnected(true);
+        if (initialCode) {
+          pairWithCode(initialCode);
+        }
+      });
+      peer.on("disconnected", () => setConnected(false));
+      peer.on("error", () => setStatusMessage("Koneksi P2P gagal. Coba muat ulang halaman."));
+
+      return () => {
+        connRef.current?.close();
+        peer.destroy();
+        if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
+        streamRef.current?.getTracks().forEach((t) => t.stop());
+        landmarkerRef.current?.close();
+      };
+    }
+
+    if (!socket) return;
+
     const onConnect = () => {
       setConnected(true);
-      if (initialCode) {
-        pairWithCode(initialCode);
-      }
+      if (initialCode) pairWithCode(initialCode);
     };
     const onDisconnect = () => setConnected(false);
     const onRoomUpdate = (next: RoomSnapshot) => setRoom(next);
@@ -186,9 +280,7 @@ export default function Controller() {
     socket.on("room:update", onRoomUpdate);
     socket.on("room:closed", onRoomClosed);
 
-    if (socket.connected && initialCode) {
-      pairWithCode(initialCode);
-    }
+    if (socket.connected && initialCode) pairWithCode(initialCode);
 
     return () => {
       socket.off("connect", onConnect);
@@ -208,7 +300,7 @@ export default function Controller() {
         const msg = "Camera API butuh HTTPS dan izin browser.";
         setCameraState("error");
         setCameraMessage(msg);
-        socket.emit("camera:status", { active: false, message: msg });
+        sendCommand("camera:status", { active: false, message: msg });
         return;
       }
 
@@ -223,7 +315,7 @@ export default function Controller() {
 
       setCameraState("loading");
       setCameraMessage("Meminta izin kamera HP...");
-      socket.emit("camera:status", { active: false, message: "Menyiapkan kamera HP..." });
+      sendCommand("camera:status", { active: false, message: "Menyiapkan kamera HP..." });
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
@@ -273,7 +365,7 @@ export default function Controller() {
       setCameraState("active");
       const activeMsg = "Kamera HP aktif. Arahkan ke seluruh pemain.";
       setCameraMessage(activeMsg);
-      socket.emit("camera:status", { active: true, message: activeMsg });
+      sendCommand("camera:status", { active: true, message: activeMsg });
 
       const loop = () => {
         const video = videoRef.current;
@@ -310,7 +402,7 @@ export default function Controller() {
               drawPhoneOverlay(canvas, currentRoom.players, matches);
             }
 
-            socket.emit("game:poses", { poses, mirrored: mirroredRef.current });
+            sendCommand("game:poses", { poses, mirrored: mirroredRef.current });
           }
         }
         frameRef.current = requestAnimationFrame(loop);
@@ -320,7 +412,7 @@ export default function Controller() {
       const msg = error instanceof Error ? error.message : "Kamera gagal dibuka.";
       setCameraState("error");
       setCameraMessage(msg);
-      socket.emit("camera:status", { active: false, message: `Kamera HP gagal: ${msg}` });
+      sendCommand("camera:status", { active: false, message: `Kamera HP gagal: ${msg}` });
       streamRef.current?.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
@@ -356,7 +448,7 @@ export default function Controller() {
         </div>
         <span className={`conn-pill ${connected ? "online" : "offline"}`}>
           <Wifi size={14} aria-hidden="true" />
-          <span>{connected ? "Terhubung" : "Terputus"}</span>
+          <span>{connected ? (USE_P2P ? "P2P Siap" : "Terhubung") : "Menghubungkan"}</span>
         </span>
       </header>
 
@@ -375,9 +467,9 @@ export default function Controller() {
             <input
               id="pair-code-input"
               type="text"
-              maxLength={6}
+              maxLength={12}
               value={codeInput}
-              placeholder="ABC123"
+              placeholder="FP-ABC123"
               onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
             />
             <button type="button" className="primary-btn" onClick={() => pairWithCode(codeInput)}>
@@ -389,7 +481,6 @@ export default function Controller() {
           </section>
         ) : (
           <>
-            {/* Camera Card */}
             <section className="phone-card" aria-labelledby="cam-heading">
               <div className="card-head">
                 <div>
@@ -442,7 +533,6 @@ export default function Controller() {
               )}
             </section>
 
-            {/* Round Control & Live Scoreboard */}
             <section className="phone-card" aria-labelledby="remote-round-heading">
               <div className="card-head">
                 <div>
@@ -459,7 +549,7 @@ export default function Controller() {
                   <button
                     type="button"
                     className="secondary-btn"
-                    onClick={() => socket.emit("game:end")}
+                    onClick={() => sendCommand("game:end")}
                   >
                     <Square size={16} aria-hidden="true" />
                     <span>Akhiri Ronde</span>
@@ -468,7 +558,7 @@ export default function Controller() {
                   <button
                     type="button"
                     className="primary-btn"
-                    onClick={() => socket.emit("game:start")}
+                    onClick={() => sendCommand("game:start")}
                   >
                     <Play size={16} fill="currentColor" aria-hidden="true" />
                     <span>{room.roundFinished ? "Main Lagi" : "Mulai Ronde"}</span>
@@ -477,7 +567,7 @@ export default function Controller() {
                 <button
                   type="button"
                   className="ghost-btn"
-                  onClick={() => socket.emit("game:reset")}
+                  onClick={() => sendCommand("game:reset")}
                 >
                   <RotateCcw size={16} aria-hidden="true" />
                   <span>Menu</span>
@@ -491,7 +581,7 @@ export default function Controller() {
                       key={p.id}
                       type="button"
                       className="tap-btn"
-                      onClick={() => socket.emit("game:tap", { slotIndex: idx })}
+                      onClick={() => sendCommand("game:tap", { slotIndex: idx })}
                     >
                       <span className="slot-dot" style={{ backgroundColor: SLOT_COLORS[p.slot] }}>
                         P{p.slot}
@@ -520,7 +610,6 @@ export default function Controller() {
               </div>
             </section>
 
-            {/* Player Count & Names */}
             <section className="phone-card" aria-labelledby="remote-players-heading">
               <div className="card-head">
                 <div>
@@ -541,7 +630,7 @@ export default function Controller() {
                       type="button"
                       className={`pill-btn ${active ? "active" : ""}`}
                       aria-pressed={active}
-                      onClick={() => socket.emit("players:configure", { count })}
+                      onClick={() => sendCommand("players:configure", { count })}
                     >
                       {active && <Check size={14} aria-hidden="true" />}
                       <span>{count} Pemain</span>
@@ -560,7 +649,7 @@ export default function Controller() {
                       className={`pill-btn ${active ? "active" : ""}`}
                       aria-pressed={active}
                       disabled={room.roundStarted}
-                      onClick={() => socket.emit("round:duration", { seconds: opt.seconds })}
+                      onClick={() => sendCommand("round:duration", { seconds: opt.seconds })}
                     >
                       <span>{opt.label}</span>
                     </button>
@@ -580,7 +669,7 @@ export default function Controller() {
                       onChange={(e) => setNameDrafts({ ...nameDrafts, [idx]: e.target.value })}
                       onBlur={() => {
                         const names = room.players.map((pl, i) => nameDrafts[i] ?? pl.name);
-                        socket.emit("players:configure", { names });
+                        sendCommand("players:configure", { names });
                       }}
                     />
                   </div>
@@ -588,7 +677,6 @@ export default function Controller() {
               </div>
             </section>
 
-            {/* Remote Game Picker */}
             <section className="phone-card" aria-labelledby="remote-games-heading">
               <p className="kicker">PILIH GAME DARI HP</p>
               <h2 id="remote-games-heading">Katalog 50 Game</h2>
@@ -626,7 +714,7 @@ export default function Controller() {
                       type="button"
                       className={`remote-game-item ${chosen ? "chosen" : ""}`}
                       disabled={room.roundStarted}
-                      onClick={() => socket.emit("game:select", { gameId: game.id })}
+                      onClick={() => sendCommand("game:select", { gameId: game.id })}
                     >
                       <span>{String(game.number).padStart(2, "0")}</span>
                       <div>

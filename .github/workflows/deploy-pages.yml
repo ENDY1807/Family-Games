@@ -48,6 +48,7 @@ jobs:
         env:
           VITE_BASE_PATH: "/${{ github.event.repository.name }}/"
           VITE_SERVER_URL: ${{ github.event.inputs.server_url || vars.VITE_SERVER_URL || '' }}
+          VITE_P2P_MODE: ${{ (github.event.inputs.server_url || vars.VITE_SERVER_URL) == '' && 'true' || 'false' }}
         run: |
           npm run build
           rm -rf _site
